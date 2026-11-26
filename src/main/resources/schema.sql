@@ -319,3 +319,207 @@ CREATE TABLE IF NOT EXISTS reschedule_record (
     created_by        VARCHAR(128),
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- ============================================================================
+-- 特性 3：实物拆批 / 载具交接 / 合批
+--
+-- 成员存储选择：【显式逐晶圆成员关系】。
+--   wafer 保存每片晶圆的全局唯一编号与“根批次内稳定序号 seq_no”；
+--   lot_member 是“当前归属”，每片晶圆恰好一行（UNIQUE(wafer_id)），
+--   拆批/退回/合批都在事务内把这一行重挂到新 lot_id，因此任意时刻：
+--     * 一片晶圆至多属于一个在用批次（唯一约束 + 单行重挂）；
+--     * 任意两批成员交集为空；
+--     * lot.wafer_count 始终由 lot_member 当前行数重算，不相信申请片数。
+--   区间 [a,b] 仅作为对显式成员的“压缩视图”派生（同 root_lot 内连续 seq 合并），
+--   不作为存储真相，也不会跨根批次因序号相邻而误并。
+--   wafer_journey_event 逐片保存搬运/归属证据，区间不压缩这些证据。
+-- ============================================================================
+
+-- 拆出的子批在“申请已批准、实物尚未搬完”阶段允许 0 片当前成员；搬完才置 READY。
+ALTER TABLE lot DROP CONSTRAINT IF EXISTS lot_wafer_count_check;
+ALTER TABLE lot DROP CONSTRAINT IF EXISTS lot_wafer_count_nonneg;
+ALTER TABLE lot ADD CONSTRAINT lot_wafer_count_nonneg CHECK (wafer_count >= 0);
+
+-- ----------------------------------------------------------------------------
+-- 载具（Carrier / FOUP /  cassette）：晶圆物理存放器具，有容量与启用/冻结状态
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS carrier (
+    id                     BIGSERIAL PRIMARY KEY,
+    carrier_no             VARCHAR(64)  NOT NULL UNIQUE,
+    name                   VARCHAR(128),
+    capacity_wafers        INTEGER      NOT NULL CHECK (capacity_wafers > 0),
+    -- ENABLED / DISABLED（中途停用）；frozen=TRUE 表示因搬运交叉异常被冻结
+    status                 VARCHAR(16)  NOT NULL DEFAULT 'ENABLED',
+    enabled                BOOLEAN      NOT NULL DEFAULT TRUE,
+    frozen                 BOOLEAN      NOT NULL DEFAULT FALSE,
+    location               VARCHAR(128),
+    created_at             TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at             TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- ----------------------------------------------------------------------------
+-- 晶圆唯一身份。seq_no 在 root_lot_id（根批次）内稳定且唯一，跨根批次可重复。
+-- current_carrier_id 为单片当前真实载具（单列 => 至多位于一个载具）。
+-- quality_state 允许到片级；批次冻结是批级开关，合批时两者都核对。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wafer (
+    id                   BIGSERIAL PRIMARY KEY,
+    wafer_no             VARCHAR(128) NOT NULL UNIQUE,
+    root_lot_id          BIGINT       REFERENCES lot (id),
+    root_lot_no          VARCHAR(64),
+    seq_no               INTEGER      NOT NULL,
+    product_code         VARCHAR(64),
+    quality_state        VARCHAR(16)  NOT NULL DEFAULT 'OK',
+    current_carrier_id   BIGINT       REFERENCES carrier (id),
+    -- 订单末工序完成去重标记（权威去重表另见 order_wafer_completion）
+    completed_order_id   BIGINT,
+    status               VARCHAR(24)  NOT NULL DEFAULT 'ACTIVE',
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (root_lot_id, seq_no)
+);
+CREATE INDEX IF NOT EXISTS idx_wafer_carrier ON wafer (current_carrier_id);
+CREATE INDEX IF NOT EXISTS idx_wafer_root ON wafer (root_lot_id, seq_no);
+
+-- ----------------------------------------------------------------------------
+-- 当前批次成员关系（显式）。每片晶圆仅一行 => 同时只能属于一个在用批次。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS lot_member (
+    id          BIGSERIAL PRIMARY KEY,
+    lot_id      BIGINT NOT NULL REFERENCES lot (id),
+    wafer_id    BIGINT NOT NULL REFERENCES wafer (id),
+    member_seq  INTEGER,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (wafer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lot_member_lot ON lot_member (lot_id);
+
+-- ----------------------------------------------------------------------------
+-- 逐片履历 / 搬运证据（只追加）：创建、上架、拆批申请/批准、扫码搬运、退回、合批
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS wafer_journey_event (
+    id                  BIGSERIAL PRIMARY KEY,
+    event_no            VARCHAR(64)  NOT NULL UNIQUE,
+    wafer_id            BIGINT       NOT NULL REFERENCES wafer (id),
+    event_type          VARCHAR(32)  NOT NULL,
+    from_lot_no         VARCHAR(64),
+    to_lot_no           VARCHAR(64),
+    from_carrier_no     VARCHAR(64),
+    to_carrier_no       VARCHAR(64),
+    ref_type            VARCHAR(24),
+    ref_no              VARCHAR(64),
+    scan_no             VARCHAR(80),
+    actor_name          VARCHAR(128),
+    note                VARCHAR(500),
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_wje_wafer ON wafer_journey_event (wafer_id, id);
+CREATE INDEX IF NOT EXISTS idx_wje_ref ON wafer_journey_event (ref_no);
+
+-- ----------------------------------------------------------------------------
+-- 拆批申请 / 批准单。质量员划定成员并批准去向；工装员逐片扫码确认实物搬运。
+-- status: REQUESTED / APPROVED / PARTIALLY_MOVED / COMPLETED / CANCELLED
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS split_application (
+    id                    BIGSERIAL PRIMARY KEY,
+    split_no              VARCHAR(64)  NOT NULL UNIQUE,
+    parent_lot_id         BIGINT       NOT NULL REFERENCES lot (id),
+    child_lot_id          BIGINT       REFERENCES lot (id),
+    child_lot_no          VARCHAR(64),
+    source_carrier_id     BIGINT       REFERENCES carrier (id),
+    target_carrier_id     BIGINT       REFERENCES carrier (id),
+    reason                VARCHAR(500),
+    status                VARCHAR(24)  NOT NULL DEFAULT 'REQUESTED',
+    planned_count         INTEGER      NOT NULL DEFAULT 0,
+    confirmed_count       INTEGER      NOT NULL DEFAULT 0,
+    carriers_frozen       BOOLEAN      NOT NULL DEFAULT FALSE,
+    requested_by          VARCHAR(128),
+    requested_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    approved_by           VARCHAR(128),
+    approved_at           TIMESTAMPTZ,
+    completed_at          TIMESTAMPTZ,
+    cancelled_by          VARCHAR(128),
+    cancelled_at          TIMESTAMPTZ,
+    cancel_reason         VARCHAR(500),
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_split_parent ON split_application (parent_lot_id, status);
+
+-- 拆批明细：申请批准时写入计划成员；reservation_active 期间该片不能被另一张
+-- 未结拆批申请重复占用（部分唯一索引兜底“两人申请同一晶圆”）。
+CREATE TABLE IF NOT EXISTS split_item (
+    id                   BIGSERIAL PRIMARY KEY,
+    split_id             BIGINT       NOT NULL REFERENCES split_application (id),
+    wafer_id             BIGINT       NOT NULL REFERENCES wafer (id),
+    seq_no               INTEGER,
+    -- PLANNED / CONFIRMED / RETURNED / CANCELLED
+    status               VARCHAR(16)  NOT NULL DEFAULT 'PLANNED',
+    reservation_active   BOOLEAN      NOT NULL DEFAULT TRUE,
+    scan_no              VARCHAR(80),
+    confirmed_by         VARCHAR(128),
+    confirmed_at         TIMESTAMPTZ,
+    from_carrier_id      BIGINT       REFERENCES carrier (id),
+    to_carrier_id        BIGINT       REFERENCES carrier (id),
+    return_scan_no       VARCHAR(80),
+    returned_by          VARCHAR(128),
+    returned_at          TIMESTAMPTZ,
+    UNIQUE (split_id, wafer_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_split_item_active_wafer
+    ON split_item (wafer_id) WHERE reservation_active;
+CREATE INDEX IF NOT EXISTS idx_split_item_wafer ON split_item (wafer_id);
+
+-- ----------------------------------------------------------------------------
+-- 合批记录 / 明细。合格性全部满足才允许执行；执行时把所有成员重挂到目的批。
+-- status: PREVIEW / PENDING / COMPLETED / CANCELLED
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS merge_record (
+    id                        BIGSERIAL PRIMARY KEY,
+    merge_no                  VARCHAR(64)  NOT NULL UNIQUE,
+    destination_lot_id        BIGINT       REFERENCES lot (id),
+    destination_lot_no        VARCHAR(64),
+    destination_carrier_id    BIGINT       REFERENCES carrier (id),
+    source_lot_nos            VARCHAR(1000),
+    status                    VARCHAR(24)  NOT NULL DEFAULT 'PENDING',
+    wafer_count               INTEGER      NOT NULL DEFAULT 0,
+    eligibility_ok            BOOLEAN      NOT NULL DEFAULT FALSE,
+    eligibility_json          TEXT,
+    reason                    VARCHAR(500),
+    created_by                VARCHAR(128),
+    created_at                TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    confirmed_by              VARCHAR(128),
+    confirmed_at              TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS merge_item (
+    id            BIGSERIAL PRIMARY KEY,
+    merge_id      BIGINT NOT NULL REFERENCES merge_record (id),
+    source_lot_id BIGINT NOT NULL REFERENCES lot (id),
+    source_lot_no VARCHAR(64) NOT NULL,
+    wafer_count   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_merge_item_merge ON merge_item (merge_id);
+
+-- ----------------------------------------------------------------------------
+-- 订单完成量按晶圆去重：同一 (订单, 晶圆) 仅一行，拆批祖先数量不会放大产量。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS order_wafer_completion (
+    id            BIGSERIAL PRIMARY KEY,
+    order_id      BIGINT      NOT NULL REFERENCES production_order (id),
+    wafer_id      BIGINT      NOT NULL REFERENCES wafer (id),
+    lot_no        VARCHAR(64),
+    completed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (order_id, wafer_id)
+);
+
+-- 逐晶圆工序完工证据（每次 lot 工序完工，为其当前每位成员追加；可重复工序/返工多行）
+CREATE TABLE IF NOT EXISTS wafer_step_completion (
+    id            BIGSERIAL PRIMARY KEY,
+    wafer_id      BIGINT      NOT NULL REFERENCES wafer (id),
+    order_id      BIGINT      REFERENCES production_order (id),
+    step_seq      INTEGER     NOT NULL,
+    lot_id        BIGINT      REFERENCES lot (id),
+    receipt_no    VARCHAR(80),
+    completed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_wsc_wafer_step ON wafer_step_completion (wafer_id, step_seq);

@@ -314,6 +314,8 @@ public class SchedulePlanner {
             case "PAUSED_HELD" -> "LOT_PAUSED_IN_FURNACE";
             case "COMPLETED" -> "LOT_COMPLETED";
             case "SCRAPPED" -> "LOT_SCRAPPED";
+            case "MERGED" -> "LOT_MERGED";
+            case "PENDING_SPLIT" -> "LOT_SPLIT_MOVE_PENDING";
             case "READY" -> {
                 if (lot.openHoldCount() > 0 || "FROZEN".equals(lot.qualityState())) {
                     yield "QUALITY_FROZEN";
@@ -355,6 +357,8 @@ public class SchedulePlanner {
             case "LOT_PAUSED_IN_FURNACE" -> "批次运行中被质量暂停，保留在炉内等待处置，不能再次派工";
             case "LOT_COMPLETED" -> "批次已完成全部工序";
             case "LOT_SCRAPPED" -> "批次已报废";
+            case "LOT_MERGED" -> "批次已合入目的批，不再单独派工";
+            case "LOT_SPLIT_MOVE_PENDING" -> "拆出的新批尚未完成全部实物搬运扫码确认，不能领取/派工下一工序";
             case "QUALITY_FROZEN" -> "批次存在未解除的质量冻结/暂停";
             case "PREDECESSOR_NOT_DONE" -> "前序工序尚未取得实际完工回执";
             case "RECIPE_NOT_SPECIFIED" -> "当前工序未指定炉管配方";

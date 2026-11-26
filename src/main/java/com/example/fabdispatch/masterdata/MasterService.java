@@ -5,6 +5,7 @@ import com.example.fabdispatch.common.Ids;
 import com.example.fabdispatch.data.MasterDataDao;
 import com.example.fabdispatch.data.Views;
 import com.example.fabdispatch.domain.Lot;
+import com.example.fabdispatch.material.WaferLedger;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,10 +20,12 @@ public class MasterService {
 
     private final MasterDataDao dao;
     private final Ids ids;
+    private final WaferLedger waferLedger;
 
-    public MasterService(MasterDataDao dao, Ids ids) {
+    public MasterService(MasterDataDao dao, Ids ids, WaferLedger waferLedger) {
         this.dao = dao;
         this.ids = ids;
+        this.waferLedger = waferLedger;
     }
 
     // ============================ 查询 ============================
@@ -126,7 +129,9 @@ public class MasterService {
             OffsetDateTime readyAt,
             OffsetDateTime prevActualEndAt,
             Integer waitLimitMinutes,
-            String stepName
+            String stepName,
+            List<String> waferNos,
+            String sourceCarrierNo
     ) {
     }
 
@@ -202,8 +207,44 @@ public class MasterService {
                 historyNo, lotId, stepSeq,
                 stepRows.get(0).get("step_code"), stepRows.get(0).get("step_name"));
 
+        // 特性3：为批次建立逐晶圆唯一身份与显式成员关系（片数仍以 waferCount 为准）
+        if (req.waferNos() != null && !req.waferNos().isEmpty()
+                && req.waferNos().size() != req.waferCount()) {
+            throw ApiException.badRequest("WAFER_NOS_COUNT_MISMATCH",
+                    "waferNos 数量 " + req.waferNos().size() + " 与 waferCount " + req.waferCount() + " 不一致");
+        }
+        waferLedger.provisionForNewLot(lotId, req.waferCount(), req.waferNos());
+        if (req.sourceCarrierNo() != null && !req.sourceCarrierNo().isBlank()) {
+            var carrier = dao.jdbc().queryForList("SELECT id FROM carrier WHERE carrier_no=?",
+                    req.sourceCarrierNo());
+            if (carrier.isEmpty()) {
+                throw ApiException.badRequest("CARRIER_NOT_FOUND",
+                        "sourceCarrierNo 指定的载具不存在: " + req.sourceCarrierNo());
+            }
+            Long carrierId = ((Number) carrier.get(0).get("id")).longValue();
+            int cap = dao.jdbc().queryForObject("SELECT capacity_wafers FROM carrier WHERE id=?",
+                    Integer.class, carrierId);
+            if (req.waferCount() > cap) {
+                throw ApiException.conflict("CARRIER_CAPACITY_EXCEEDED",
+                        "来源载具 " + req.sourceCarrierNo() + " 容量 " + cap + " 小于批次片数 " + req.waferCount());
+            }
+            dao.jdbc().update("UPDATE wafer SET current_carrier_id=? WHERE root_lot_id=?", carrierId, lotId);
+        }
+
         Lot lot = dao.requireLot(lotNo);
-        return Views.lot(lot, dao);
+        Map<String, Object> view = Views.lot(lot, dao);
+        // 特性3：建批即建档，直接回传逐晶圆身份与成员区间，方便调用方取 waferNos
+        view.put("memberCount", req.waferCount());
+        view.put("membershipRelationCount", req.waferCount());
+        view.put("waferNos", waferLedger.waferNos(lotId));
+        view.put("waferSeqs", waferLedger.waferSeqs(lotId));
+        var segs = waferLedger.segments(lotId);
+        view.put("segments", segs);
+        view.put("memberSegments", segs);
+        view.put("ranges", waferLedger.ranges(lotId));
+        view.put("segmentCount", segs.size());
+        view.put("producible", "READY".equals(lot.dispatchStatus()));
+        return view;
     }
 
     public record CreateFurnaceRequest(String furnaceNo, String name, Integer capacityWafers,

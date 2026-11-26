@@ -5,6 +5,13 @@
 并处理维护窗、质量冻结 / 炉内暂停 / 处置、人工改排、并发争抢、回执重传、
 跨日等候窗口与异常待办。
 
+**特性 3（本题新增）：局部异常下的实物拆批、载具交接扫码与合批办理。**
+以晶圆全局唯一编号保存归属，批次片数始终由“当前显式成员”重算；保证每片晶圆
+同一时刻只属于一个在用批次、只位于一个载具；支持“整批冻结等待”与“拆出正常片
+续产”两种处置的量化对照、扫码搬运幂等、搬运一半的取消冲突与载具冻结恢复、
+退回单片后的区间分裂，以及带质量 / 产品 / 工序 / 配方 / 载具容量核验的合批，
+订单完成量按晶圆去重。详见文末 **第 9 节** 与 `e2e-feature3.py`。
+
 技术栈：**Java 21 字节码 / JDK 25 实测运行、Spring Boot 3.5、Spring JDBC、PostgreSQL 14+（开发实测 18.1）、springdoc-openapi 2.8**。
 纯后端 API + 一个零构建的设备模拟单页；OpenAPI 3 文档与 Swagger UI 齐备。
 
@@ -71,8 +78,10 @@ PGPASSWORD=ccdev /opt/postgresql-18/bin/psql -h 127.0.0.1 -U ccdev -d ccdev \
 | 调度员甲 | `scheduler` | `scheduler123` | 试排、确认、改排、取消、维护窗 |
 | 调度员乙（争抢同一炉时段用） | `scheduler2` | `scheduler123` | 同上 |
 | 机台操作端 | `operator` | `operator123` | 领取、开工 / 完工回执、维护状态 |
-| 质量人员 | `quality` | `quality123` | 冻结、炉内暂停、处置、待办处理 |
-| 管理员 | `admin` | `admin123` | 全部接口 + 建炉管等主数据 |
+| 质量人员 | `quality` | `quality123` | 冻结、炉内暂停、处置、**批准拆批 / 合批**、待办处理 |
+| 质量人员乙（并发申请同一晶圆用） | `quality2` | `quality123` | 同质量角色 |
+| 工装员（扫码搬运 / 载具交接） | `tooling` | `tooling123` | 角色仍为 `EQUIPMENT`，可扫码、载具停用 / 上架 / 交接 |
+| 管理员 | `admin` | `admin123` | 全部接口 + 建炉管 / 载具等主数据 |
 
 登录：
 
@@ -262,6 +271,28 @@ python3 e2e-verify.py                 # 默认 http://127.0.0.1:8080
 ALL E2E CHECKS PASSED        # 进程退出码 0
 ```
 
+### 特性 3 端到端脚本（拆批 / 载具 / 合批，70~77 个断言）
+
+```bash
+python3 e2e-feature3.py             # 默认 http://127.0.0.1:8080
+# 或 ./verify.sh 会先跑基础 64 项，再跑特性 3 全套
+```
+
+脚本同样只用标准库、可重复执行（时间戳后缀自建订单 / 批次 / 载具 / 炉管），
+并对内置种子 `LOT-SPLIT-24` 做只读对照。最近一次实际执行（最终
+`target/fab-dispatch-1.0.0.jar`，JDK 25.0.1，PostgreSQL 18.1，全新 `dispatch98` 库）：
+
+```
+断言通过 77，失败 0     # 并发“扫码 vs 取消”走到“扫码先赢”分支（校验项更多）
+ALL FEATURE-3 CHECKS PASSED
+断言通过 70，失败 0     # 重跑走到“取消先赢”分支（另一合法交错，子断言较少）
+ALL FEATURE-3 CHECKS PASSED
+```
+
+两种并发交错都已在多次重复执行中分别观察到且全部通过；同一次验收只会随机走到
+其中一种，因此通过断言总数可能是 **77（扫码先提交）或 70（取消先提交）**，均为 0 失败。
+同一最终构件上 `e2e-verify.py` 仍为 **64 / 0**，无回归。详见第 9 节。
+
 实际观察到的关键证据（单号每次运行变化）：
 
 - `IMMEDIATE => A 09:00~09:20(margin8), B 09:20~09:40(margin0)，两炉`
@@ -310,7 +341,8 @@ ALL E2E CHECKS PASSED        # 进程退出码 0
 .
 ├── pom.xml
 ├── Dockerfile / docker-compose.yml / settings-docker.xml
-├── e2e-verify.py                 # 64 断言端到端验证（零三方依赖）
+├── e2e-verify.py                 # 基础 64 断言端到端验证（零三方依赖）
+├── e2e-feature3.py               # 特性3：拆批/载具/合批 70~77 断言（零三方依赖）
 └── src/main/
     ├── resources/
     │   ├── application.yml
@@ -329,5 +361,183 @@ ALL E2E CHECKS PASSED        # 进程退出码 0
         ├── quality/              # 冻结/暂停/处置
         ├── maintenance/          # 维护窗
         ├── todo/                 # 异常待办
-        └── query/                # 履历/订单进度/占用/看板
+        ├── material/             # 特性3：晶圆身份/显式成员/载具/拆批/合批
+        └── query/                # 履历/订单进度(含晶圆去重)/占用/看板
 ```
+
+---
+
+## 9. 特性 3：实物拆批、载具交接与合批（本题交付）
+
+局部质量异常时，质量员要在“整批冻结等待复检”与“把确认正常的晶圆拆成新批先续产”
+之间做决定。本服务把**实物动作**（逐片扫码搬运、载具交接）与**系统归属**严格绑定：
+只有实物搬运经工装扫码确认，成员关系与真实载具位置才在同一事务里改变，新批也才
+从 `PENDING_SPLIT` 变为可派工 / 可领取下一工序的 `READY`。
+
+### 9.1 成员存储：显式逐晶圆关系（本题选定的一种实现）
+
+- `wafer`：每片晶圆一行，`wafer_no` 全局唯一；`(root_lot_id, seq_no)` 唯一，
+  `seq_no` 是该片在**根批次内的稳定序号**（样例 1..24），拆 / 合 / 退回都不变。
+  `current_carrier_id` 为单列 → 每片**至多在一个载具**。
+- `lot_member`：**当前归属**的显式关系，每片晶圆恰好一行，`UNIQUE(wafer_id)`
+  从存储层保证一片**同一时刻只属于一个在用批次**；拆 / 退 / 合都是 `UPDATE lot_member
+  SET lot_id=? WHERE wafer_id=?` 重挂这一行，因此任意两批交集恒为空。
+- `lot.wafer_count` **不再被信任为输入**：每次变动后执行
+  `wafer_count := count(lot_member WHERE lot_id=?)` 重算；批次详情同时返回
+  `memberCount / membershipRelationCount`（显式关系行数）。
+- **区间只是派生压缩视图，不是存储真相**：`GET /api/lots/{lotNo}/segments`
+  按 `root_lot_no + 连续 seq_no` 归并出 `[from,to]`。分段键含根批次，跨来源批
+  即使序号相邻 / 相同也绝不误并。区间不压缩任何逐片搬运证据——
+  `wafer_journey_event` 为每片追加 `CREATED/LOADED/SPLIT_REQUESTED/SPLIT_APPROVED/
+  SPLIT_MOVED/WAFER_RETURNED/MERGED/CARRIER_TRANSFER` 证据，可用
+  `GET /api/wafers/{waferNo}/path` 查询某片完整路径。
+
+题目序号示例（端到端脚本逐项断言）：
+
+```
+初始 24 片：            ranges=[[1,24]]                 segmentCount=1, 关系 24
+拆出 1..18 后：         子批 [[1,18]] (18) / 父批 [[19,24]] (6)
+第 7 片检测退回后：     出批 [[1,6],[8,18]] (17, 两段) / 父批 [[7,7],[19,24]] (7)
+之后 18+6 合批：        目的批恢复 [[1,24]] (24, 一段)
+```
+
+### 9.2 样例与“整批等待 vs 拆批”量化对照
+
+启动后已内置只读样例：批次 **`LOT-SPLIT-24`**（24 片 `WF-SPLIT-01..24`，序号 1..24，
+整批 `FROZEN`）、原载具 **`CAR-SPLIT-SRC`**（装 24 片）、空载具
+**`CAR-SPLIT-NEW-25`**（容量 25）。
+
+| 处置 | 可续产片数 | 占用载具 | 代价 / 收益 |
+| --- | ---: | ---: | --- |
+| 整批冻结等待复检 | **0** | **1**（原载具） | 工序一致、无需额外载具 / 独立履历 / 合批核验，但 18 片正常晶圆一起等待 |
+| 拆出 1..18，扫码搬入空 25 容量载具 | **18** | **2**（原载具 6 + 新载具 18） | 提前释放 18 片产能，但需额外载具、子批独立履历、日后合批核验 |
+
+```bash
+# 对照分析（不写库）
+curl -s "localhost:8080/api/lots/LOT-SPLIT-24/split-options?normalCount=18&targetCarrierNo=CAR-SPLIT-NEW-25" \
+  -H "Authorization: Bearer $QA"
+# wholeLotWaitOption.continuableWafers=0 carriersUsed=1
+# splitOption.continuableWafersAfterMoveConfirmed=18 carriersUsed=2
+```
+
+### 9.3 推荐办理顺序（Swagger 中 tag「10/11/12」）
+
+```bash
+QA=$(... login quality/quality123 ...);  OP=$(... login operator/operator123 ...)
+
+# 1) 必须先保持质量冻结（沿用既有质量接口）
+curl -X POST localhost:8080/api/quality/lots/L24/freeze -H "Authorization: Bearer $QA" \
+  -H 'Content-Type: application/json' -d '{"reason":"局部异常，18 片正常 / 6 片待复检"}'
+
+# 2) 质量员划定可拆成员并批准去向（POST /api/splits 默认“划定+批准”；
+#    POST /api/split-applications 默认仅 REQUESTED，需再 .../approve）
+curl -X POST localhost:8080/api/splits -H "Authorization: Bearer $QA" \
+  -H 'Content-Type: application/json' -d '{
+    "parentLotNo":"L24","waferSeqs":[1,2,"...",18],
+    "newLotNo":"L24-GOOD","targetCarrierNo":"CAR-NEW-25"}'
+
+# 3) 批准后、搬运前：子批 PENDING_SPLIT / memberCount=0 / producible=false，
+#    父批 FROZEN / producible=false —— 不会“两批同时可生产”。
+# 4) 工装员逐片扫码确认实物搬运；不传 wafer 标识且 body 为 {} 表示扫完所有剩余片
+curl -X POST localhost:8080/api/splits/SPL..../scan -H "Authorization: Bearer $OP" \
+  -H 'Content-Type: application/json' -d '{"waferNo":"WF-...-01","scanNo":"SCAN-1"}'
+# 全部 confirmed 后 split=COMPLETED，子批转 READY，才能试排/确认/领取下一工序。
+```
+
+主要接口（均在 `/api/**` 鉴权内；ADMIN 全放行。另提供 `/api/quality/...`、
+`/api/material/...`、`/api/lot-merges`、`/api/lots/{lotNo}/split(s)`、
+`/api/lots/merge(s)` 等常见路径别名，请求字段也兼容 `waferNos/waferSeqs/members`、
+`newLotNo/childLotNo/targetLotNo`、`targetCarrierNo/destinationCarrierNo/toCarrierNo` 等命名）：
+
+| 域 | 方法与主路径 | 角色 |
+| --- | --- | --- |
+| 载具 | `POST /api/carriers`、`GET /api/carriers[/{no}]` | 建：ADMIN/SCHEDULER/EQUIPMENT |
+| | `POST /api/carriers/{no}/load`、`.../disable|enable|freeze|unfreeze` | EQUIPMENT/ADMIN |
+| | `POST /api/carriers/transfer`（只交接载具、不改批次归属） | EQUIPMENT/ADMIN |
+| 晶圆 / 成员 | `GET /api/wafers/{waferNo}`、`/api/wafers/{waferNo}/path` | 登录 |
+| | `GET /api/lots/{lotNo}/members`、`.../wafers`、`.../segments` | 登录 |
+| | `GET /api/material/conservation`、`/api/material/intersection?lotNos=A,B` | 登录 |
+| 拆批 | `POST /api/splits`、`GET /api/splits[/{no}]`、`GET /api/lots/{lotNo}/splits` | 写：QUALITY/ADMIN |
+| | `POST /api/splits/{no}/approve` | QUALITY/ADMIN |
+| | `POST /api/splits/{no}/scan`（支持单片 / `waferSeqs:[...]` 批量 / `{}` 全部） | EQUIPMENT/ADMIN |
+| | `POST /api/splits/{no}/cancel`、`.../recover` | cancel：QUALITY/SCHEDULER/ADMIN；recover：+EQUIPMENT |
+| | `POST /api/splits/{no}/return-wafer` | EQUIPMENT/QUALITY/ADMIN |
+| 合批 | `POST /api/merges/preview`、`GET /api/merges/eligibility` | 登录 |
+| | `POST /api/merges`（合格即执行；`pending:true` 建 PENDING 再 `.../confirm`） | QUALITY/SCHEDULER/ADMIN |
+| | `POST /api/merges/{no}/confirm|execute|approve|complete` | QUALITY/SCHEDULER/ADMIN |
+| 订单 | `GET /api/orders/{orderNo}/progress` 新增 `completedWafers` 等晶圆去重字段 | 登录 |
+
+### 9.4 扫码幂等、取消 / 搬运竞争、中途停用与退回
+
+- **重复扫码不重复计片**：相同 `scanNo` 重传返回 `duplicate:true`；同一片换一个码
+  再扫返回 `duplicate:true, reason=WAFER_ALREADY_SCANNED`，`confirmedCount` 不变。
+- **两人申请同一晶圆**：创建拆批先 `SELECT ... FOR UPDATE` 锁父批行，再查
+  `split_item.reservation_active` 占用；另有**部分唯一索引**
+  `uq_split_item_active_wafer ON split_item(wafer_id) WHERE reservation_active`
+  兜底。Barrier 并发实测恰一成一 `409 WAFER_ALREADY_IN_SPLIT`。
+- **取消只能作用于“零片已搬”**：`confirmed_count=0` 才置 `CANCELLED` 并释放计划占用；
+  只要有片已确认，返回 `409 SPLIT_PARTIALLY_MOVED`，同时（`noRollbackFor=ApiException`
+  保证落库）把拆批置 `PARTIALLY_MOVED + carriers_frozen=true`、**冻结来源 / 目的载具**、
+  固化已确认成员并写异常待办——不假装全部回位。随后可 `.../recover` 解冻载具继续扫完，
+  或逐片 `.../return-wafer` 退回。
+- **取消 × 扫码并发**：两事务在 `split_application` 行锁上串行，只有两种合法交错，
+  端到端脚本都已分别跑到并断言守恒：取消先赢 → `CANCELLED/0` 且扫码收 `SPLIT_CANCELLED`；
+  扫码先赢 → 恰搬 1 片、取消收 `SPLIT_PARTIALLY_MOVED`、两载具冻结、冻结期扫码收
+  `SPLIT_CARRIERS_FROZEN`，`recover` 后扫完为 `COMPLETED/2`。
+- **载具中途停用**：`.../disable` 后再扫码得到 `409 CARRIER_DISABLED`，失败扫码在任何
+  写入前拦截，成员 / 位置 / 计数不变；`.../enable` 后可继续扫完。
+- **单片检测退回**：`return-wafer` 必须同时给 `fromCarrierNo`（须等于晶圆当前真实载具）
+  与 `toCarrierNo`（启用、容量足）；任一不符给 `CARRIER_CONFIRMATION_REQUIRED` /
+  `SOURCE_CARRIER_MISMATCH` / `CARRIER_CAPACITY_EXCEEDED` 且**不改归属**；双确认通过后
+  才把该行重挂回父批并改真实载具。
+
+### 9.5 合批合格性、工序差异拦截与订单去重产量
+
+`POST /api/merges/preview`（或 `GET /api/merges/eligibility?lotNos=A,B&carrierNo=C`）
+逐项核对并返回 `eligible + reasonCodes + checks`，全部满足才可执行：
+
+1. 所有批 / 成员无质量冻结：批 `quality_state≠FROZEN`、无 `OPEN quality_hold`、
+   无片级 `FROZEN`（否则 `MERGE_QUALITY_FROZEN`）；
+2. 产品相同（`MERGE_PRODUCT_MISMATCH`）；
+3. **当前工序 `current_step_seq` 相同**（`MERGE_STEP_MISMATCH` /
+   `MERGE_PROCESS_DIVERGED`）——18 片已走完氧化到 seq20、6 片还在 seq10 时，
+   **即使同一祖先也不得直接合批**；待 6 片也走完该工序、双方同处 seq20 才放行；
+4. 当前工序允许配方一致（`MERGE_RECIPE_MISMATCH` / `MERGE_ALLOWED_RECIPE_MISMATCH`）；
+5. 各批为 `READY` 且无在炉有效绑定（`MERGE_LOT_NOT_READY`）；
+6. 目的载具启用 / 未冻结，且投影占用
+   `载具现占用 − 合批晶圆已在该载具的片数 + 合批总片数 ≤ capacity`
+   （`MERGE_CARRIER_CAPACITY_EXCEEDED` / `DEST_CARRIER_CAPACITY_EXCEEDED`）。
+
+执行时所有成员重挂到目的批（可传已存在的 `destinationLotNo`，或给新号自动建继承
+订单 / 路线 / 工序的目的批；都不传则取成员最多的来源批为 survivor），来源批置
+`MERGED`（成员 0、行政终结，订单完成判定将其视同终态），并为**每一片**（含本就在
+目的批的 survivor 成员）写 `MERGED` 路径证据。
+
+**订单完成量按晶圆去重**：批次走完末工序时，为其当前每位成员向
+`order_wafer_completion(order_id, wafer_id)` 写 `ON CONFLICT DO NOTHING`，唯一约束
+`UNIQUE(order_id, wafer_id)` 保证一片在同一订单只计一次完工；拆批 / 合批产生的祖先批
+数量不会放大产量。`GET /api/orders/{orderNo}/progress` 因此给出
+`completedWafers = completedWaferQty = completedWaferCount = completedQuantity =
+outputWafers` 与 `distinctWafers`、`waferBasedProgressPct`。样例中 24 片历经
+“父→18 子 + 6 父→合回 24”，末工序完工后 `completedWafers=24`、`...Pct=100`，
+而订单下有 2 条批次记录——产量按 24 片而非按批数倍增。
+
+### 9.6 实际验证结论（本题）
+
+`e2e-feature3.py`（仅标准库、可重复执行）在最终构件上实测通过，覆盖：
+401/403 与新账号；种子 24/18/6 只读对照；自建 24 片全流程；申请阶段不可双生产；
+单片 + 两种重复扫码幂等；18 片区间 / 载具 / 交集 / 守恒；质量冻结合批拦截；
+18 片推进后的工序差异拦截与绕过预览直接合批 409；6 片追平后合批成功、区间恢复
+`[1,24]`、来源批 `MERGED/0`、载具 24/25；订单晶圆去重 24；第 7 片退回的
+`[[1,6],[8,18]]=17` 与载具双确认；两人 Barrier 并发申请同一晶圆；两阶段申请 /
+未批准禁扫 / 零搬运取消；取消×扫码两种交错 + 半搬冻结 + recover；载具中途停用；
+晶圆路径事件；OpenAPI 新路径。
+
+```
+python3 e2e-feature3.py
+# 多次运行：扫码先赢分支 断言通过 77，失败 0；取消先赢分支 断言通过 70，失败 0
+```
+
+并发分支导致断言总数在 70 / 77 间变化属预期（两种合法交错的子检查数量不同），
+失败数始终为 0。同一最终构件上基础套件 `python3 e2e-verify.py` 实测
+**断言通过 64，失败 0**，无回归。

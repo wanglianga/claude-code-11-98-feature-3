@@ -8,6 +8,7 @@ import com.example.fabdispatch.data.RunQueries;
 import com.example.fabdispatch.domain.Furnace;
 import com.example.fabdispatch.domain.Lot;
 import com.example.fabdispatch.domain.RouteStep;
+import com.example.fabdispatch.material.WaferLedger;
 import com.example.fabdispatch.scheduling.SchedulingService;
 import com.example.fabdispatch.todo.TodoService;
 import org.springframework.stereotype.Service;
@@ -26,13 +27,15 @@ public class ExecutionService {
     private final RunQueries runQueries;
     private final TodoService todoService;
     private final com.example.fabdispatch.common.Ids ids;
+    private final WaferLedger waferLedger;
 
     public ExecutionService(MasterDataDao dao, RunQueries runQueries, TodoService todoService,
-                            com.example.fabdispatch.common.Ids ids) {
+                            com.example.fabdispatch.common.Ids ids, WaferLedger waferLedger) {
         this.dao = dao;
         this.runQueries = runQueries;
         this.todoService = todoService;
         this.ids = ids;
+        this.waferLedger = waferLedger;
     }
 
     public record ClaimRequest(String equipmentNo, String operatorName) {
@@ -311,6 +314,8 @@ public class ExecutionService {
 
             String disposition = requestDispositions.getOrDefault(lotNo, (String) b.get("disposition"));
             closeCurrentHistory(lotId, runNo, receiptNo, actualEnd, requestNotes.get(lotNo));
+            // 特性3：为该批当前每位成员追加逐晶圆工序完工证据（按晶圆身份，拆/合不丢片、不重复计片）
+            waferLedger.recordStepCompletionForMembers(lotId, lot.currentStepSeq(), receiptNo, actualEnd);
 
             if ("SCRAP".equals(disposition)) {
                 dao.jdbc().update("UPDATE lot SET dispatch_status='SCRAPPED', completed_at=?, updated_at=now() WHERE id=?",
@@ -341,6 +346,8 @@ public class ExecutionService {
                     dao.jdbc().update("UPDATE lot SET dispatch_status='COMPLETED', completed_at=?, " +
                                     "updated_at=now() WHERE id=?",
                             java.sql.Timestamp.from(actualEnd.toInstant()), lotId);
+                    // 特性3：当前每位成员记一次订单完工，(order,wafer) 唯一 => 按晶圆去重，祖先批不放大产量
+                    waferLedger.markOrderCompletedForLot(lotId, lotNo, actualEnd);
                     dao.jdbc().update("UPDATE furnace_run_lot SET status='COMPLETED', binding_active=FALSE " +
                             "WHERE id=?", b.get("frl_id"));
                     advanced.add(Map.of("lotNo", lotNo, "outcome", "ORDER_ROUTE_COMPLETED"));
@@ -406,8 +413,10 @@ public class ExecutionService {
             long oid = ((Number) o.get("id")).longValue();
             Long total = dao.jdbc().queryForObject("SELECT count(*) FROM lot WHERE order_id=?",
                     Long.class, oid);
+            // MERGED 来源批行政上已终结（成员已并入目的批，由目的批继续/完工），计入终态
             Long terminal = dao.jdbc().queryForObject(
-                    "SELECT count(*) FROM lot WHERE order_id=? AND dispatch_status IN ('COMPLETED','SCRAPPED')",
+                    "SELECT count(*) FROM lot WHERE order_id=? " +
+                            "AND dispatch_status IN ('COMPLETED','SCRAPPED','MERGED')",
                     Long.class, oid);
             if (total != null && total > 0 && terminal != null && terminal.equals(total)) {
                 dao.jdbc().update("UPDATE production_order SET status='COMPLETED', completed_at=now() WHERE id=?",

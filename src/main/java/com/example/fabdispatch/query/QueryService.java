@@ -6,6 +6,7 @@ import com.example.fabdispatch.data.MasterDataDao;
 import com.example.fabdispatch.data.Views;
 import com.example.fabdispatch.domain.Furnace;
 import com.example.fabdispatch.domain.Lot;
+import com.example.fabdispatch.material.WaferLedger;
 import org.springframework.stereotype.Service;
 
 import java.time.OffsetDateTime;
@@ -18,9 +19,42 @@ import java.util.Map;
 public class QueryService {
 
     private final MasterDataDao dao;
+    private final WaferLedger waferLedger;
 
-    public QueryService(MasterDataDao dao) {
+    public QueryService(MasterDataDao dao, WaferLedger waferLedger) {
         this.dao = dao;
+        this.waferLedger = waferLedger;
+    }
+
+    /** 在标准批次视图上补充：当前成员数（权威片数）、区间、载具、是否真正可续产。 */
+    private Map<String, Object> enrich(Lot lot, Map<String, Object> view) {
+        try {
+            Map<String, Object> mem = waferLedger.membershipView(lot.lotNo(), lot.id());
+            view.put("memberCount", mem.get("memberCount"));
+            view.put("membershipRelationCount", mem.get("membershipRelationCount"));
+            view.put("waferNos", mem.get("waferNos"));
+            view.put("waferSeqs", mem.get("waferSeqs"));
+            view.put("segments", mem.get("segments"));
+            view.put("memberSegments", mem.get("memberSegments"));
+            view.put("ranges", mem.get("ranges"));
+            view.put("segmentCount", mem.get("segmentCount"));
+            view.put("currentCarrierNos", mem.get("carrierNos"));
+            int mc = (int) mem.get("memberCount");
+            boolean qualityClear = !"FROZEN".equals(lot.qualityState()) && lot.openHoldCount() == 0;
+            boolean producible = "READY".equals(lot.dispatchStatus()) && mc > 0 && qualityClear;
+            view.put("producible", producible);
+            view.put("dispatchableNow", producible);
+            view.put("canClaimNextProcess", producible);
+            view.put("continuableWafers", producible ? mc : 0);
+            view.put("producibleWafers", producible ? mc : 0);
+            view.put("availableWafers", mc);
+            // 以当前成员数作为对外权威 waferCount（与列保持一致；拆批过程中列已由成员重算）
+            view.put("waferCount", mc);
+        } catch (Exception e) {
+            // 成员表尚未就绪等极端情况下不拖垮基础批次查询
+            view.put("memberCount", lot.waferCount());
+        }
+        return view;
     }
 
     // ------------------------------------------------------------ 批次 / 履历
@@ -37,12 +71,17 @@ public class QueryService {
             args.add(qualityState.toUpperCase());
         }
         sql.append(" ORDER BY id");
-        return dao.jdbc().query(sql.toString(), (rs, i) -> Views.lot(Lot.MAPPER.mapRow(rs, i), dao),
-                args.toArray());
+        List<Lot> lots = dao.jdbc().query(sql.toString(), Lot.MAPPER, args.toArray());
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Lot l : lots) {
+            out.add(enrich(l, Views.lot(l, dao)));
+        }
+        return out;
     }
 
     public Map<String, Object> lot(String lotNo) {
-        return Views.lot(dao.requireLot(lotNo), dao);
+        Lot lot = dao.requireLot(lotNo);
+        return enrich(lot, Views.lot(lot, dao));
     }
 
     public List<Map<String, Object>> history(String lotNo) {
@@ -124,6 +163,27 @@ public class QueryService {
         out.put("lots", lotProgress);
         out.put("lotCount", lotProgress.size());
         out.put("progressPct", lotProgress.isEmpty() ? 0 : (int) Math.round(sumPct / lotProgress.size()));
+
+        // —— 特性3：订单完成量按晶圆去重（拆批/合批祖先数量不加入产量）——
+        long orderPk = ((Number) raw.get("id")).longValue();
+        int distinctWafers = waferLedger.distinctOrderWafers(orderPk);
+        int completedWafers = waferLedger.completedWaferCount(orderPk);
+        Object totalWafersRaw = raw.get("total_wafers");
+        int declaredTotal = totalWafersRaw == null ? distinctWafers : ((Number) totalWafersRaw).intValue();
+        int waferDenominator = Math.max(declaredTotal, distinctWafers);
+        out.put("distinctWafers", distinctWafers);
+        out.put("currentMemberWafers", distinctWafers);
+        out.put("completedWafers", completedWafers);
+        out.put("completedWaferQty", completedWafers);
+        out.put("completedWaferCount", completedWafers);
+        out.put("completedQuantity", completedWafers);
+        out.put("completedQty", completedWafers);
+        out.put("outputWafers", completedWafers);
+        out.put("waferTotal", waferDenominator);
+        out.put("totalWaferQty", waferDenominator);
+        out.put("waferBasedProgressPct",
+                waferDenominator == 0 ? 0 : (int) Math.round(100.0 * completedWafers / waferDenominator));
+        out.put("orderCompletionDedupByWafer", true);
         return out;
     }
 

@@ -17,3 +17,8 @@ for i in $(seq 1 30); do
 done
 
 python3 e2e-verify.py "$@"
+
+# 特性 3：实物拆批 / 载具交接 / 合批（自成一体、可重复执行）
+echo ""
+echo "================ 特性3：拆批/载具/合批 ================"
+python3 e2e-feature3.py

@@ -5,6 +5,7 @@ import com.example.fabdispatch.common.Ids;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -14,6 +15,7 @@ import java.time.OffsetDateTime;
  * 首次启动写入虚构演示数据（幂等：已有 admin 账号则跳过）。
  */
 @Component
+@Order(20)
 public class DataSeeder implements CommandLineRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DataSeeder.class);
